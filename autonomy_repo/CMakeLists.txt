@@ -14,6 +14,8 @@ install(PROGRAMS
     scripts/p3_plot.py
     scripts/navigator.py
     scripts/perception_controller.py
+    scripts/frontier_explorer.py
+    scripts/frontier_explorer_stop.py
     DESTINATION lib/${PROJECT_NAME}
 )
 

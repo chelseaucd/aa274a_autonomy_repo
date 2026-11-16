@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""
+Frontier exploration node (HW5 section prep).
+
+Subscribes:  /state (TurtleBotState), /map (OccupancyGrid), /nav_success (Bool)
+Publishes:   /cmd_nav (TurtleBotState)  -> goal for the navigator
+
+Loop: pick the closest frontier state, send it to the navigator, wait for /nav_success.
+  - success  -> pick the next frontier
+  - failure  -> remember the goal as "bad" and pick another one instead of stopping
+  - timeout  -> treat as a failure
+Stops when no frontier is left for a few seconds in a row.
+"""
+
+import numpy as np
+import rclpy
+from rclpy.node import Node
+from scipy.signal import convolve2d
+
+from asl_tb3_msgs.msg import TurtleBotState
+from asl_tb3_lib.grids import StochOccupancyGrid2D
+from nav_msgs.msg import OccupancyGrid
+from std_msgs.msg import Bool
+
+
+def window_counts(mask, window_size):
+    kernel = np.ones((window_size, window_size), dtype=int)
+    return convolve2d(mask.astype(int), kernel, mode="same")
+
+
+def explore(occupancy, window_size=11, min_unknown=0.25, min_free=0.35, occupied_thresh=50):
+    probs = occupancy.probs
+    unknown_mask = probs == -1
+    occupied_mask = probs >= occupied_thresh
+    free_mask = (probs != -1) & (probs < occupied_thresh)
+
+    unknown_counts = window_counts(unknown_mask, window_size)
+    occupied_counts = window_counts(occupied_mask, window_size)
+    free_counts = window_counts(free_mask, window_size)
+
+    n = window_size ** 2
+    frontier_mask = (unknown_counts >= min_unknown * n) & \
+                    (occupied_counts == 0) & \
+                    (free_counts >= min_free * n)
+
+    ky, kx = np.nonzero(frontier_mask)
+    return occupancy.grid2state(np.column_stack((kx, ky)))
+
+
+def closest_frontier(frontier_states, current_state):
+    if frontier_states.size == 0:
+        return None, np.inf
+    
+    distances = np.linalg.norm(frontier_states - current_state, axis=1)
+    i = np.argmin(distances)
+    return frontier_states[i], distances[i]
+
+
+def choose_goal(occupancy, robot_xy, bad_goals, window_size, min_goal_dist, bad_goal_radius):
+    """
+    Closest frontier state that is
+      - not too close to the robot (the navigator rejects very short plans),
+      - not near a goal that already failed,
+      - free according to the navigator's own collision check (occupancy.is_free).
+    Returns (goal_xy or None, number of raw frontier states).
+    """
+    frontier = explore(occupancy, window_size=window_size)
+    num_raw = len(frontier)
+    if num_raw == 0:
+        return None, 0
+
+    keep = np.linalg.norm(frontier - robot_xy, axis=1) >= min_goal_dist
+    for bad in bad_goals:
+        keep &= np.linalg.norm(frontier - bad, axis=1) >= bad_goal_radius
+    frontier = frontier[keep]
+
+    order = np.argsort(np.linalg.norm(frontier - robot_xy, axis=1))
+    for i in order:
+        if occupancy.is_free(frontier[i]):
+            return frontier[i], num_raw
+    return None, num_raw
+
+
+class FrontierExplorer(Node):
+    def __init__(self):
+        super().__init__("frontier_explorer")
+
+        self.declare_parameter("window_size", 11)
+        self.declare_parameter("nav_window_size", 9)
+        self.declare_parameter("min_goal_dist", 0.3)
+        self.declare_parameter("bad_goal_radius", 0.3)
+        self.declare_parameter("goal_timeout", 60.0)
+        self.declare_parameter("settle_time", 1.0)
+        self.declare_parameter("done_ticks", 5)
+
+        self.state = None
+        self.occupancy = None
+        self.goal = None
+        self.goal_sent_time = None
+        self.next_goal_time = None
+        self.bad_goals = []
+        self.no_frontier_ticks = 0
+        self.done = False
+
+        self.cmd_nav_pub = self.create_publisher(TurtleBotState, "/cmd_nav", 10)
+        self.create_subscription(TurtleBotState, "/state", self.state_callback, 10)
+        self.create_subscription(OccupancyGrid, "/map", self.map_callback, 10)
+        self.create_subscription(Bool, "/nav_success", self.nav_success_callback, 10)
+        self.create_timer(1.0, self.timer_callback)
+
+        self.get_logger().info("Frontier explorer started")
+
+    def param(self, name):
+        return self.get_parameter(name).value
+
+    def now(self):
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def state_callback(self, msg: TurtleBotState):
+        self.state = msg
+
+    def map_callback(self, msg: OccupancyGrid):
+        self.occupancy = StochOccupancyGrid2D(
+            resolution=msg.info.resolution,
+            size_xy=np.array([msg.info.width, msg.info.height]),
+            origin_xy=np.array([msg.info.origin.position.x, msg.info.origin.position.y]),
+            window_size=self.param("nav_window_size"),
+            probs=msg.data,
+        )
+
+    def nav_success_callback(self, msg: Bool):
+        if self.goal is None or self.done:
+            return
+        if msg.data:
+            self.get_logger().info(f"Reached goal ({self.goal[0]:.2f}, {self.goal[1]:.2f})")
+        else:
+            self.get_logger().warn(
+                f"Navigation to ({self.goal[0]:.2f}, {self.goal[1]:.2f}) failed, picking another goal")
+            self.bad_goals.append(self.goal.copy())
+        self.goal = None
+        self.next_goal_time = self.now() + self.param("settle_time")
+
+    def timer_callback(self):
+        if self.done or self.state is None or self.occupancy is None:
+            return
+
+        if self.goal is not None:
+            if self.now() - self.goal_sent_time > self.param("goal_timeout"):
+                self.get_logger().warn("Goal timed out, picking another goal")
+                self.bad_goals.append(self.goal.copy())
+                self.goal = None
+            else:
+                return
+
+        if self.next_goal_time is not None and self.now() < self.next_goal_time:
+            return
+
+        self.send_next_goal()
+
+    def send_next_goal(self):
+        robot_xy = np.array([self.state.x, self.state.y])
+        goal, num_raw = choose_goal(
+            self.occupancy, robot_xy, self.bad_goals,
+            window_size=self.param("window_size"),
+            min_goal_dist=self.param("min_goal_dist"),
+            bad_goal_radius=self.param("bad_goal_radius"),
+        )
+
+        if goal is None:
+            self.no_frontier_ticks += 1
+            if self.no_frontier_ticks >= self.param("done_ticks"):
+                self.done = True
+                self.get_logger().info(
+                    f"Exploration complete ({num_raw} frontier states left, all unreachable)"
+                    if num_raw else "Exploration complete: no frontier left")
+            return
+        self.no_frontier_ticks = 0
+
+        theta = float(np.arctan2(goal[1] - robot_xy[1], goal[0] - robot_xy[0]))
+        msg = TurtleBotState(x=float(goal[0]), y=float(goal[1]), theta=theta)
+        self.cmd_nav_pub.publish(msg)
+
+        self.goal = np.asarray(goal, dtype=float)
+        self.goal_sent_time = self.now()
+        self.get_logger().info(
+            f"New goal ({goal[0]:.2f}, {goal[1]:.2f}), "
+            f"{np.linalg.norm(goal - robot_xy):.2f} m away, {num_raw} frontier states")
+
+
+if __name__ == "__main__":
+    rclpy.init()
+    node = FrontierExplorer()
+    rclpy.spin(node)
+    rclpy.shutdown()

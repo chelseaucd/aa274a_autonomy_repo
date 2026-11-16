@@ -13,6 +13,7 @@ from asl_tb3_lib.grids import StochOccupancyGrid2D
 from asl_tb3_lib.math_utils import wrap_angle
 from asl_tb3_lib.navigation import BaseNavigator, TrajectoryPlan
 from asl_tb3_msgs.msg import TurtleBotControl, TurtleBotState
+from std_msgs.msg import Bool
 
 
 class AStar:
@@ -131,14 +132,31 @@ class Navigator(BaseNavigator):
         self.V_PREV_THRESH = 1e-4
         self.V_prev = self.om_prev = self.t_prev = 0.0
 
+        # Section 7: frontier_explorer_stop.py (stop_method "pause_topic") publishes
+        # True on /nav_pause to stop the robot at a stop sign, False to release it.
+        self.paused = False
+        self.create_subscription(Bool, "/nav_pause", self.pause_callback, 10)
+
+    def pause_callback(self, msg: Bool):
+        if msg.data != self.paused:
+            self.get_logger().info("Paused" if msg.data else "Unpaused")
+        self.paused = msg.data
+
     def compute_heading_control(self, state: TurtleBotState,
                                 goal: TurtleBotState) -> TurtleBotControl:
+        if self.paused:
+            return TurtleBotControl(v=0.0, omega=0.0)
         error = wrap_angle(goal.theta - state.theta)
         return TurtleBotControl(v=0.0, omega=float(self.kp * error))
 
     def compute_trajectory_tracking_control(self, state: TurtleBotState,
                                             plan: TrajectoryPlan,
                                             t: float) -> TurtleBotControl:
+        if self.paused:
+            # stand still; the explorer resends the goal afterwards, which replans
+            self.V_prev = self.om_prev = 0.0
+            self.t_prev = float(t)
+            return TurtleBotControl(v=0.0, omega=0.0)
         dt = max(float(t) - self.t_prev, 0.0)
         sample_t = float(np.clip(t, 0.0, plan.duration))
         x_d, xd_d, xdd_d = [float(splev(sample_t, plan.path_x_spline, der=d))

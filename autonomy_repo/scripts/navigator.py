@@ -19,6 +19,8 @@ from std_msgs.msg import Bool
 class AStar:
     """Eight-connected A* on a grid anchored at the current robot position."""
 
+    ESCAPE_RADIUS = 0.3  # [m] around the start, see is_free
+
     def __init__(self, statespace_lo, statespace_hi, x_init, x_goal,
                  occupancy, resolution=0.1):
         self.statespace_lo = np.asarray(statespace_lo, dtype=float)
@@ -55,8 +57,22 @@ class AStar:
                 return False
         key = tuple(point)
         if key not in self._free_cache:
-            self._free_cache[key] = bool(self.occupancy.is_free(point))
+            if self.distance(point, self.x_init) <= self.ESCAPE_RADIUS:
+                # Near the robot only reject cells that are occupied themselves, so a
+                # robot that ended up next to an obstacle can still plan its way out
+                # instead of every plan failing at the start.
+                self._free_cache[key] = self._cell_is_free(point)
+            else:
+                self._free_cache[key] = bool(self.occupancy.is_free(point))
         return self._free_cache[key]
+
+    def _cell_is_free(self, point):
+        if not hasattr(self.occupancy, "probs"):
+            return bool(self.occupancy.is_free(point))
+        kx, ky = self.occupancy.state2grid(point)
+        kx = int(np.clip(kx, 0, self.occupancy.probs.shape[1] - 1))
+        ky = int(np.clip(ky, 0, self.occupancy.probs.shape[0] - 1))
+        return self.occupancy.probs[ky, kx] < 50   # unknown (-1) or free
 
     @staticmethod
     def distance(x1, x2):

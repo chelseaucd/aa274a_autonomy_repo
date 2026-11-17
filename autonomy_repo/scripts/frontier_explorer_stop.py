@@ -13,8 +13,8 @@ Subscribes:  /state (TurtleBotState), /map (OccupancyGrid), /nav_success (Bool),
 Publishes:   /cmd_nav (TurtleBotState), /nav_pause (Bool, only with stop_method "pause_topic")
 
 How the robot is stopped (parameter stop_method):
-  "hold_pose"   - send the robot's current pose to /cmd_nav. The navigator cannot plan
-                  a path to where it already is, so it stops following the old plan.
+  "hold_pose"   - send the robot's current pose to /cmd_nav. The navigator holds
+                  that pose without constructing a trajectory.
   "pause_topic" - publish True on /nav_pause; navigator.py outputs zero velocity while
                   paused. Publishes False when the stop is over.
 """
@@ -95,7 +95,6 @@ class FrontierExplorerStop(Node):
     def __init__(self):
         super().__init__("frontier_explorer_stop")
 
-        # exploration (same as frontier_explorer.py)
         self.declare_parameter("window_size", 11)
         self.declare_parameter("nav_window_size", 9)
         self.declare_parameter("min_goal_dist", 0.3)
@@ -103,7 +102,10 @@ class FrontierExplorerStop(Node):
         self.declare_parameter("goal_timeout", 60.0)
         self.declare_parameter("settle_time", 1.0)
         self.declare_parameter("done_ticks", 5)
-        # stop sign
+        self.declare_parameter("max_retries", 2)
+        # only a real map expansion (not SLAM noise) resets the retry/done counters
+        self.declare_parameter("min_map_growth", 100)
+
         self.declare_parameter("stop_method", "hold_pose")
         self.declare_parameter("stop_duration", 5.0)
         self.declare_parameter("ignore_duration", 3.0)
@@ -120,11 +122,13 @@ class FrontierExplorerStop(Node):
         self.bad_goals = []
         self.no_frontier_ticks = 0
         self.done = False
+        self.stalled = False
+        self.retry_count = 0
+        self.known_cells = 0
 
-        # stop sign state
         self.stopped = False
-        self.stop_until = 0.0     # stop ends at this time
-        self.ignore_until = 0.0   # detections before this time are ignored
+        self.stop_until = 0.0
+        self.ignore_until = 0.0
 
         self.cmd_nav_pub = self.create_publisher(TurtleBotState, "/cmd_nav", 10)
         self.nav_pause_pub = self.create_publisher(Bool, "/nav_pause", 10)
@@ -132,8 +136,8 @@ class FrontierExplorerStop(Node):
         self.create_subscription(OccupancyGrid, "/map", self.map_callback, 10)
         self.create_subscription(Bool, "/nav_success", self.nav_success_callback, 10)
         self.create_subscription(Bool, "/detector_bool", self.detector_callback, 10)
-        self.create_timer(1.0, self.timer_callback)        # exploration loop
-        self.create_timer(0.1, self.stop_timer_callback)   # ends the stop on time
+        self.create_timer(1.0, self.timer_callback)
+        self.create_timer(0.1, self.stop_timer_callback)
 
         self.get_logger().info(
             f"Frontier explorer (stop sign) started, stop_method={self.param('stop_method')}")
@@ -144,7 +148,6 @@ class FrontierExplorerStop(Node):
     def now(self):
         return self.get_clock().now().nanoseconds * 1e-9
 
-    # ---------------- callbacks ----------------
     def state_callback(self, msg: TurtleBotState):
         self.state = msg
 
@@ -156,13 +159,21 @@ class FrontierExplorerStop(Node):
             window_size=self.param("nav_window_size"),
             probs=msg.data,
         )
+        known_cells = int(np.count_nonzero(self.occupancy.probs >= 0))
+        if known_cells >= self.known_cells + self.param("min_map_growth"):
+            self.known_cells = known_cells
+            self.retry_count = 0
+            self.no_frontier_ticks = 0
+            if self.stalled:
+                self.stalled = False
+                self.bad_goals.clear()
+                self.get_logger().info("Map expanded; resuming exploration")
 
     def nav_success_callback(self, msg: Bool):
-        # while stopped, /nav_success comes from our own stop (e.g. the failed
-        # plan to the current pose), not from the frontier goal: ignore it
         if self.goal is None or self.done or self.stopped:
             return
         if msg.data:
+            self.retry_count = 0
             self.get_logger().info(f"Reached goal ({self.goal[0]:.2f}, {self.goal[1]:.2f})")
         else:
             self.get_logger().warn(
@@ -172,16 +183,15 @@ class FrontierExplorerStop(Node):
         self.next_goal_time = self.now() + self.param("settle_time")
 
     def detector_callback(self, msg: Bool):
-        if not msg.data or self.done or self.state is None:
+        if not msg.data or self.done or self.stalled or self.state is None:
             return
         now = self.now()
-        # timing logic: ignore detections while stopped and shortly after resuming
         if self.stopped or now < self.ignore_until:
             return
         self.start_stop(now)
 
     def timer_callback(self):
-        if self.done or self.stopped or self.state is None or self.occupancy is None:
+        if self.done or self.stalled or self.stopped or self.state is None or self.occupancy is None:
             return
 
         if self.goal is not None:
@@ -189,6 +199,9 @@ class FrontierExplorerStop(Node):
                 self.get_logger().warn("Goal timed out, picking another goal")
                 self.bad_goals.append(self.goal.copy())
                 self.goal = None
+                self.stop_navigation()
+                self.next_goal_time = self.now() + self.param("settle_time")
+                return
             else:
                 return
 
@@ -203,10 +216,8 @@ class FrontierExplorerStop(Node):
         if self.now() >= self.stop_until:
             self.resume()
         elif self.param("stop_method") == "pause_topic":
-            # keep repeating so the navigator stays paused even if one message is lost
             self.nav_pause_pub.publish(Bool(data=True))
 
-    # ---------------- stop sign ----------------
     def start_stop(self, now):
         self.stopped = True
         self.stop_until = now + self.param("stop_duration")
@@ -217,9 +228,7 @@ class FrontierExplorerStop(Node):
         if self.param("stop_method") == "pause_topic":
             self.nav_pause_pub.publish(Bool(data=True))
         else:
-            # goal at the current pose: no valid plan, so the navigator stops tracking
-            self.cmd_nav_pub.publish(TurtleBotState(
-                x=float(self.state.x), y=float(self.state.y), theta=float(self.state.theta)))
+            self.stop_navigation()
 
     def resume(self):
         self.stopped = False
@@ -229,15 +238,15 @@ class FrontierExplorerStop(Node):
             f"Resuming exploration, ignoring stop signs for {self.param('ignore_duration'):.1f} s")
 
         if self.goal is not None:
-            # replan to the same frontier goal from where the robot stopped;
-            # the timeout restarts so the stop does not count against the goal
             self.publish_goal(self.goal)
             self.goal_sent_time = self.now()
 
-    # ---------------- exploration ----------------
+    def stop_navigation(self):
+        self.cmd_nav_pub.publish(TurtleBotState(
+            x=float(self.state.x), y=float(self.state.y), theta=float(self.state.theta)))
+
     def publish_goal(self, goal):
         robot_xy = np.array([self.state.x, self.state.y])
-        # face the direction of travel so the navigator does not need a final turn
         theta = float(np.arctan2(goal[1] - robot_xy[1], goal[0] - robot_xy[0]))
         self.cmd_nav_pub.publish(TurtleBotState(x=float(goal[0]), y=float(goal[1]), theta=theta))
 
@@ -253,10 +262,21 @@ class FrontierExplorerStop(Node):
         if goal is None:
             self.no_frontier_ticks += 1
             if self.no_frontier_ticks >= self.param("done_ticks"):
-                self.done = True
-                self.get_logger().info(
-                    f"Exploration complete ({num_raw} frontier states left, all unreachable)"
-                    if num_raw else "Exploration complete: no frontier left")
+                self.stop_navigation()
+                if num_raw == 0:
+                    self.done = True
+                    self.get_logger().info("Exploration complete: no frontier left")
+                elif self.retry_count < self.param("max_retries"):
+                    self.retry_count += 1
+                    self.bad_goals.clear()
+                    self.no_frontier_ticks = 0
+                    self.get_logger().warn(
+                        f"{num_raw} frontier states remain; retry round {self.retry_count}")
+                else:
+                    self.stalled = True
+                    self.get_logger().warn(
+                        f"Exploration stalled: {num_raw} frontier states remain after "
+                        f"{self.retry_count} retry rounds")
             return
         self.no_frontier_ticks = 0
 

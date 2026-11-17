@@ -11,7 +11,7 @@ from scipy.interpolate import splev, splrep
 
 from asl_tb3_lib.grids import StochOccupancyGrid2D
 from asl_tb3_lib.math_utils import wrap_angle
-from asl_tb3_lib.navigation import BaseNavigator, TrajectoryPlan
+from asl_tb3_lib.navigation import BaseNavigator, NavMode, TrajectoryPlan
 from asl_tb3_msgs.msg import TurtleBotControl, TurtleBotState
 from std_msgs.msg import Bool
 
@@ -121,6 +121,8 @@ class AStar:
 
 
 class Navigator(BaseNavigator):
+    HOLD_THRESH = 0.05  # [m] goal this close to the robot = hold in place
+
     def __init__(self):
         super().__init__()
         self.kp = 2.0
@@ -141,6 +143,45 @@ class Navigator(BaseNavigator):
         if msg.data != self.paused:
             self.get_logger().info("Paused" if msg.data else "Unpaused")
         self.paused = msg.data
+        if self.paused:
+            self.stop()
+
+    def compute_control(self) -> TurtleBotControl:
+        # Skip state transitions and replanning while the stop-sign pause is active.
+        if self.paused:
+            return TurtleBotControl()
+        return super().compute_control()
+
+    def replan(self, goal: TurtleBotState) -> None:
+        if self.state is None:
+            return
+        distance = np.hypot(goal.x - self.state.x, goal.y - self.state.y)
+        # A current-pose command is the explorer's stop/cancel command. Use a small
+        # fixed threshold (not near_thresh) so real frontier goals are never
+        # reported as reached without moving.
+        if distance < self.HOLD_THRESH:
+            self.stop()
+            self.goal = goal
+            self.plan = None
+            self.is_planned = True
+            self.switch_mode(NavMode.PARK)
+            self.nav_success_pub.publish(Bool(data=True))
+            return
+        super().replan(goal)
+
+    def map_callback(self, msg) -> None:
+        self.occupancy = StochOccupancyGrid2D(
+            resolution=msg.info.resolution,
+            size_xy=np.array([msg.info.width, msg.info.height]),
+            origin_xy=np.array([msg.info.origin.position.x, msg.info.origin.position.y]),
+            window_size=9, probs=msg.data,
+        )
+        # A current-pose hold has no trajectory. Otherwise retain the library's
+        # original waypoint check and replanning behavior.
+        if (self.is_planned and self.plan is not None
+                and not all(self.occupancy.is_free(s) for s in self.plan.path[1:])):
+            self.is_planned = False
+            self.replan(self.goal)
 
     def compute_heading_control(self, state: TurtleBotState,
                                 goal: TurtleBotState) -> TurtleBotControl:

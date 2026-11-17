@@ -9,7 +9,8 @@ Loop: pick the closest frontier state, send it to the navigator, wait for /nav_s
   - success  -> pick the next frontier
   - failure  -> remember the goal as "bad" and pick another one instead of stopping
   - timeout  -> treat as a failure
-Stops when no frontier is left for a few seconds in a row.
+Stops when no frontier is left for a few seconds in a row. If frontiers remain
+but every candidate is blocked or previously failed, retries are bounded.
 """
 
 import numpy as np
@@ -92,6 +93,9 @@ class FrontierExplorer(Node):
         self.declare_parameter("goal_timeout", 60.0)
         self.declare_parameter("settle_time", 1.0)
         self.declare_parameter("done_ticks", 5)
+        self.declare_parameter("max_retries", 2)
+        # only a real map expansion (not SLAM noise) resets the retry/done counters
+        self.declare_parameter("min_map_growth", 100)
 
         self.state = None
         self.occupancy = None
@@ -101,6 +105,9 @@ class FrontierExplorer(Node):
         self.bad_goals = []
         self.no_frontier_ticks = 0
         self.done = False
+        self.stalled = False
+        self.retry_count = 0
+        self.known_cells = 0
 
         self.cmd_nav_pub = self.create_publisher(TurtleBotState, "/cmd_nav", 10)
         self.create_subscription(TurtleBotState, "/state", self.state_callback, 10)
@@ -127,11 +134,21 @@ class FrontierExplorer(Node):
             window_size=self.param("nav_window_size"),
             probs=msg.data,
         )
+        known_cells = int(np.count_nonzero(self.occupancy.probs >= 0))
+        if known_cells >= self.known_cells + self.param("min_map_growth"):
+            self.known_cells = known_cells
+            self.retry_count = 0
+            self.no_frontier_ticks = 0
+            if self.stalled:
+                self.stalled = False
+                self.bad_goals.clear()
+                self.get_logger().info("Map expanded; resuming exploration")
 
     def nav_success_callback(self, msg: Bool):
         if self.goal is None or self.done:
             return
         if msg.data:
+            self.retry_count = 0
             self.get_logger().info(f"Reached goal ({self.goal[0]:.2f}, {self.goal[1]:.2f})")
         else:
             self.get_logger().warn(
@@ -141,7 +158,7 @@ class FrontierExplorer(Node):
         self.next_goal_time = self.now() + self.param("settle_time")
 
     def timer_callback(self):
-        if self.done or self.state is None or self.occupancy is None:
+        if self.done or self.stalled or self.state is None or self.occupancy is None:
             return
 
         if self.goal is not None:
@@ -149,6 +166,9 @@ class FrontierExplorer(Node):
                 self.get_logger().warn("Goal timed out, picking another goal")
                 self.bad_goals.append(self.goal.copy())
                 self.goal = None
+                self.stop_navigation()
+                self.next_goal_time = self.now() + self.param("settle_time")
+                return
             else:
                 return
 
@@ -156,6 +176,10 @@ class FrontierExplorer(Node):
             return
 
         self.send_next_goal()
+
+    def stop_navigation(self):
+        self.cmd_nav_pub.publish(TurtleBotState(
+            x=float(self.state.x), y=float(self.state.y), theta=float(self.state.theta)))
 
     def send_next_goal(self):
         robot_xy = np.array([self.state.x, self.state.y])
@@ -169,10 +193,21 @@ class FrontierExplorer(Node):
         if goal is None:
             self.no_frontier_ticks += 1
             if self.no_frontier_ticks >= self.param("done_ticks"):
-                self.done = True
-                self.get_logger().info(
-                    f"Exploration complete ({num_raw} frontier states left, all unreachable)"
-                    if num_raw else "Exploration complete: no frontier left")
+                self.stop_navigation()
+                if num_raw == 0:
+                    self.done = True
+                    self.get_logger().info("Exploration complete: no frontier left")
+                elif self.retry_count < self.param("max_retries"):
+                    self.retry_count += 1
+                    self.bad_goals.clear()
+                    self.no_frontier_ticks = 0
+                    self.get_logger().warn(
+                        f"{num_raw} frontier states remain; retry round {self.retry_count}")
+                else:
+                    self.stalled = True
+                    self.get_logger().warn(
+                        f"Exploration stalled: {num_raw} frontier states remain after "
+                        f"{self.retry_count} retry rounds")
             return
         self.no_frontier_ticks = 0
 

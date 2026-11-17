@@ -17,6 +17,7 @@ import numpy as np
 import rclpy
 from rclpy.node import Node
 from scipy.signal import convolve2d
+from scipy.ndimage import label
 
 from asl_tb3_msgs.msg import TurtleBotState
 from asl_tb3_lib.grids import StochOccupancyGrid2D
@@ -57,11 +58,40 @@ def closest_frontier(frontier_states, current_state):
     return frontier_states[i], distances[i]
 
 
+def reachable_mask(occupancy, robot_xy, escape_radius=0.3, occupied_thresh=50):
+    """
+    Cells the navigator's A* can reach from the robot: connected (8-neighbors) through
+    cells that pass occupancy.is_free, plus cells within escape_radius of the robot that
+    are not occupied themselves (same rule as the navigator's ESCAPE_RADIUS).
+    Returns None if the robot's own cell is blocked (then no filtering is done).
+    """
+    probs = occupancy.probs
+    # is_free: 1 - prod(1 - p) over the window < thresh, with unknown (-1) counted as 0
+    p = np.clip(probs, 0, 99.9) / 100.0
+    w = occupancy.window_size
+    log_free = convolve2d(np.log(1.0 - p), np.ones((w, w)), mode="same")
+    free = (1.0 - np.exp(log_free)) < occupancy.thresh
+
+    rx, ry = occupancy.state2grid(robot_xy)
+    rx = int(np.clip(rx, 0, probs.shape[1] - 1))
+    ry = int(np.clip(ry, 0, probs.shape[0] - 1))
+    ky, kx = np.indices(probs.shape)
+    near = np.hypot(kx - rx, ky - ry) * occupancy.resolution <= escape_radius
+    free |= near & (probs < occupied_thresh)
+
+    labels, _ = label(free, structure=np.ones((3, 3)))
+    if labels[ry, rx] == 0:
+        return None
+    return labels == labels[ry, rx]
+
+
 def choose_goal(occupancy, robot_xy, bad_goals, window_size, min_goal_dist, bad_goal_radius):
     """
     Closest frontier state that is
       - not too close to the robot (the navigator rejects very short plans),
       - not near a goal that already failed,
+      - reachable from the robot through free space (frontier cells seen through gaps
+        narrower than the robot would make every plan fail),
       - free according to the navigator's own collision check (occupancy.is_free).
     Returns (goal_xy or None, number of raw frontier states).
     """
@@ -71,6 +101,12 @@ def choose_goal(occupancy, robot_xy, bad_goals, window_size, min_goal_dist, bad_
         return None, 0
 
     keep = np.linalg.norm(frontier - robot_xy, axis=1) >= min_goal_dist
+    reach = reachable_mask(occupancy, robot_xy)
+    if reach is not None:
+        k = occupancy.state2grid(frontier)
+        k[:, 0] = np.clip(k[:, 0], 0, reach.shape[1] - 1)
+        k[:, 1] = np.clip(k[:, 1], 0, reach.shape[0] - 1)
+        keep &= reach[k[:, 1], k[:, 0]]
     for bad in bad_goals:
         keep &= np.linalg.norm(frontier - bad, axis=1) >= bad_goal_radius
     frontier = frontier[keep]
